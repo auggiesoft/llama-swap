@@ -149,3 +149,61 @@ routing:
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `unknown device "gpu9"`)
 }
+
+func TestValidateBudget_Classes(t *testing.T) {
+	base := BudgetConfig{
+		Devices:   map[string]int{"gpu0": 24564, "gpu1": 24564},
+		Margin:    500,
+		Classes:   map[string][]string{"gpu": {"gpu0", "gpu1"}},
+		DeviceEnv: map[string]string{"gpu0": "CUDA_VISIBLE_DEVICES=0", "gpu1": "CUDA_VISIBLE_DEVICES=1"},
+	}
+
+	// floating model is valid
+	assert.NoError(t, ValidateBudget(base, map[string]ModelConfig{
+		"float": {VRAM: map[string]int{"gpu": 9382}},
+	}))
+
+	// class name colliding with device
+	bad := base
+	bad.Classes = map[string][]string{"gpu0": {"gpu1"}}
+	err := ValidateBudget(bad, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "collides with a device")
+
+	// class member without deviceEnv
+	bad = base
+	bad.DeviceEnv = map[string]string{"gpu0": "CUDA_VISIBLE_DEVICES=0"}
+	err = ValidateBudget(bad, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no deviceEnv entry")
+
+	// two class keys on one model
+	bad = base
+	bad.Classes = map[string][]string{"gpu": {"gpu0", "gpu1"}, "any": {"gpu0"}}
+	err = ValidateBudget(bad, map[string]ModelConfig{
+		"m": {VRAM: map[string]int{"gpu": 100, "any": 100}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than one class key")
+
+	// floating model hardcoding the placement env var
+	err = ValidateBudget(base, map[string]ModelConfig{
+		"m": {VRAM: map[string]int{"gpu": 100}, Env: []string{"CUDA_VISIBLE_DEVICES=1"}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "placement would override")
+
+	// malformed deviceEnv
+	bad = base
+	bad.DeviceEnv = map[string]string{"gpu0": "not-an-assignment", "gpu1": "CUDA_VISIBLE_DEVICES=1"}
+	err = ValidateBudget(bad, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "KEY=VALUE")
+
+	// class footprint exceeding a member's usable capacity
+	err = ValidateBudget(base, map[string]ModelConfig{
+		"m": {VRAM: map[string]int{"gpu": 24500}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds usable capacity of member")
+}

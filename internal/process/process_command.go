@@ -131,6 +131,18 @@ type ProcessCommand struct {
 
 	lastUse  atomic.Int64 // unix nano timestamp of last ServeHTTP completion
 	inflight atomic.Int64 // current in-flight ServeHTTP calls
+
+	// runtimeEnv holds per-start environment overrides (e.g. a budget-router
+	// device placement) appended after config.Env when the command launches.
+	// exec dedupes duplicate keys keeping the last entry, so these win.
+	// Written by SetRuntimeEnv before a swap starts; read at command start.
+	runtimeEnv atomic.Pointer[[]string]
+}
+
+// SetRuntimeEnv sets environment overrides applied to the next command start.
+// Entries are appended after config.Env, so same-key entries take precedence.
+func (p *ProcessCommand) SetRuntimeEnv(env []string) {
+	p.runtimeEnv.Store(&env)
 }
 
 var _ Process = (*ProcessCommand)(nil)
@@ -506,11 +518,18 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	cmd.Stderr = p.processLogger
 	cmd.Stdout = p.processLogger
 	cmd.Env = append(cmd.Environ(), p.config.Env...)
+	if extra := p.runtimeEnv.Load(); extra != nil {
+		cmd.Env = append(cmd.Env, *extra...)
+	}
 	cmd.Cancel = func() error { return p.sendStopSignal(cmd) }
 	cmd.WaitDelay = p.waitDelay
 	setProcAttributes(cmd)
 
-	p.proxyLogger.Debugf("<%s> Executing start command: %s, env: %s", p.id, strings.Join(args, " "), strings.Join(p.config.Env, ", "))
+	envDesc := p.config.Env
+	if extra := p.runtimeEnv.Load(); extra != nil {
+		envDesc = append(append([]string{}, envDesc...), *extra...)
+	}
+	p.proxyLogger.Debugf("<%s> Executing start command: %s, env: %s", p.id, strings.Join(args, " "), strings.Join(envDesc, ", "))
 
 	cmdDone := make(chan struct{})
 	if err := cmd.Start(); err != nil {

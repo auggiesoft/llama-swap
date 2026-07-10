@@ -216,12 +216,13 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	// either style, never both.
 	hasTopLevel := config.Matrix != nil || config.Groups != nil
 	rtr := config.Routing.Router
-	hasRouting := rtr.Use != "" || rtr.Settings.Matrix != nil || len(rtr.Settings.Groups) > 0 || rtr.Settings.Capacity != nil
+	hasRouting := rtr.Use != "" || rtr.Settings.Matrix != nil || len(rtr.Settings.Groups) > 0 || rtr.Settings.Capacity != nil || rtr.Settings.Budget != nil
 
 	if hasTopLevel && hasRouting {
 		return Config{}, fmt.Errorf("config uses both the legacy top-level 'matrix'/'groups' keys and the new 'routing.router' block; please migrate the top-level keys into 'routing.router' and remove them")
 	}
 
+	var budget *BudgetConfig
 	if !hasTopLevel {
 		// Multiple engines may be defined under routing.router.settings;
 		// routing.router.use selects which one is active, so there is no conflict.
@@ -236,10 +237,15 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 				return Config{}, fmt.Errorf("routing.router.use is 'matrix' but routing.router.settings.matrix is not set")
 			}
 			config.Matrix = rs.Matrix
+		case "budget":
+			if rs.Budget == nil {
+				return Config{}, fmt.Errorf("routing.router.use is 'budget' but routing.router.settings.budget is not set")
+			}
+			budget = rs.Budget
 		case "group", "":
 			config.Groups = rs.Groups
 		default:
-			return Config{}, fmt.Errorf("routing.router.use: unknown router %q (valid: group, matrix, capacity)", config.Routing.Router.Use)
+			return Config{}, fmt.Errorf("routing.router.use: unknown router %q (valid: group, matrix, capacity, budget)", config.Routing.Router.Use)
 		}
 	}
 
@@ -251,6 +257,10 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if config.Matrix != nil {
 		if err := ValidateMatrix(config.Matrix, config.Models); err != nil {
 			return Config{}, fmt.Errorf("matrix: %w", err)
+		}
+	} else if budget != nil {
+		if err := ValidateBudget(*budget, config.Models); err != nil {
+			return Config{}, fmt.Errorf("budget: %w", err)
 		}
 	} else if rtr.Use != "capacity" {
 		config = AddDefaultGroupToConfig(config)
@@ -286,12 +296,18 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	// Build the canonical Config.Routing from the effective result. Both legacy
 	// and new-style configs converge here. The Matrix pointer is shared so the
 	// compiled matrix program stays in one place.
-	if config.Matrix != nil {
+	switch {
+	case config.Matrix != nil:
 		config.Routing.Router.Use = "matrix"
-	} else if rtr.Use != "capacity" {
+	case budget != nil:
+		config.Routing.Router.Use = "budget"
+	case rtr.Use == "capacity":
+		config.Routing.Router.Use = "capacity"
+	default:
 		config.Routing.Router.Use = "group"
 	}
 	config.Routing.Router.Settings.Matrix = config.Matrix
+	config.Routing.Router.Settings.Budget = budget
 	config.Routing.Router.Settings.Groups = config.Groups
 
 	if config.Routing.Scheduler.Use == "" {

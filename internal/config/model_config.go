@@ -117,6 +117,12 @@ type ModelConfig struct {
 	// Capabilities defines what modalities and features the model supports.
 	Capabilities ModelCapConfig `yaml:"capabilities"`
 
+	// VRAM declares the model's measured memory footprint in MiB per device
+	// (keys must match routing.router.settings.budget.devices). Used only by
+	// the budget router. nil (absent) means unknown: the model runs alone.
+	// An empty map means the model uses no device memory (e.g. CPU-only).
+	VRAM map[string]int `yaml:"vram"`
+
 	// Copy of HealthCheckTimeout from global config
 	HealthCheckTimeout int `yaml:"healthCheckTimeout"`
 }

@@ -168,6 +168,11 @@ func New(cfg config.Config, muxlog *logmon.Monitor, proxylog *logmon.Monitor, up
 		if err != nil {
 			return nil, fmt.Errorf("creating matrix router: %w", err)
 		}
+	case "budget":
+		local, err = router.NewBudget(cfg, proxylog, upstreamlog)
+		if err != nil {
+			return nil, fmt.Errorf("creating budget router: %w", err)
+		}
 	default: // "group"
 		local, err = router.NewGroup(cfg, proxylog, upstreamlog)
 		if err != nil {

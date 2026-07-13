@@ -470,23 +470,31 @@ func stripAudioAPIPrefix(r *http.Request) {
 // global CORS middleware.
 func (s *Server) routes() {
 
-	modelMWs := []chain.Middleware{createContentTypeMiddleware(s.cfg.MaxRequestBodyBytes())}
+	contentTypeMW := createContentTypeMiddleware(s.cfg.MaxRequestBodyBytes())
+	profileMW := CreateProfileMiddleware(s)
+	selectorMW := CreateSelectorMiddleware(s)
+	requestContextMW := CreateRequestContextMiddleware(s.cfg)
+	inflightMW := CreateInflightMiddleware(s.inflight, s.cfg)
+	filterMW := CreateFilterMiddleware(s.cfg)
+	formFilterMW := CreateFormFilterMiddleware(s.cfg)
+	metricsMW := CreateMetricsMiddleware(s.metrics, s.cfg)
+
+	baseModelMWs := []chain.Middleware{contentTypeMW}
 	// globalConcurrencyLimit guards the top of the inference chain; a limit of
 	// 0 (the default) means no limit, so the handler is left out of the chain
 	// entirely rather than wrapping every request in a no-op semaphore.
 	if s.cfg.GlobalConcurrencyLimit > 0 {
-		modelMWs = append(modelMWs, CreateConcurrencyLimitMiddleware(s.cfg.GlobalConcurrencyLimit))
+		baseModelMWs = append(baseModelMWs, CreateConcurrencyLimitMiddleware(s.cfg.GlobalConcurrencyLimit))
 	}
-	modelMWs = append(modelMWs,
-		CreateProfileMiddleware(s),
-		CreateSelectorMiddleware(s),
-		CreateRequestContextMiddleware(s.cfg),
-		CreateInflightMiddleware(s.inflight, s.cfg),
-		CreateFilterMiddleware(s.cfg),
-		CreateFormFilterMiddleware(s.cfg),
-		CreateMetricsMiddleware(s.metrics, s.cfg),
+	baseModelMWs = append(baseModelMWs,
+		profileMW,
+		selectorMW,
+		requestContextMW,
+		inflightMW,
+		filterMW,
 	)
-	modelChain := chain.New(modelMWs...)
+	modelChain := chain.New(append(append([]chain.Middleware(nil), baseModelMWs...), formFilterMW, metricsMW)...)
+	ollamaEmbedChain := chain.New(baseModelMWs...)
 
 	mux := http.NewServeMux()
 	rt := newRouteTable(mux, CreateAuthMiddleware(s.authHooks, s.logs.ProxyLogs), s.logs.ProxyLogs)
@@ -557,10 +565,11 @@ func (s *Server) routes() {
 	rt.handleFunc("/audiocpp", grant.Upstream, handleAudioCppRedirect)
 	rt.handleFunc("/audiocpp/{audioCppPath...}", grant.Upstream, s.handleAudioCpp)
 
-	// Ollama compatibility shim (see ollama_compat.go). /api/embed goes
-	// through the full model chain so auth, filters, and inflight tracking
-	// apply; the adapter only translates the endpoint dialect.
-	rt.handle("POST /api/embed", grant.Inference, modelChain.Then(ollamaEmbedAdapter(dispatch)))
+	// Ollama compatibility shim (see ollama_compat.go). The metrics
+	// middleware runs inside the adapter, after the request is rewritten to
+	// /v1/embeddings, so activity records the request under that path with
+	// token usage parsed from the untranslated upstream response.
+	rt.handle("POST /api/embed", grant.Inference, ollamaEmbedChain.Then(ollamaEmbedAdapter(metricsMW(dispatch))))
 	rt.handleFunc("GET /api/ps", grant.Inference, s.handleOllamaPs)
 
 	// API consumed by the UI.

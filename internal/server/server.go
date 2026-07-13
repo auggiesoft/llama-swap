@@ -557,6 +557,12 @@ func (s *Server) routes() {
 	rt.handleFunc("/audiocpp", grant.Upstream, handleAudioCppRedirect)
 	rt.handleFunc("/audiocpp/{audioCppPath...}", grant.Upstream, s.handleAudioCpp)
 
+	// Ollama compatibility shim (see ollama_compat.go). /api/embed goes
+	// through the full model chain so auth, filters, and inflight tracking
+	// apply; the adapter only translates the endpoint dialect.
+	rt.handle("POST /api/embed", grant.Inference, modelChain.Then(ollamaEmbedAdapter(dispatch)))
+	rt.handleFunc("GET /api/ps", grant.Inference, s.handleOllamaPs)
+
 	// API consumed by the UI.
 	rt.handleFunc("POST /api/models/unload", grant.Operator, s.handleAPIUnloadAll)
 	rt.handleFunc("POST /api/models/unload/{model...}", grant.Operator, s.handleAPIUnloadModel)

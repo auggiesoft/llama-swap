@@ -321,6 +321,12 @@ func (s *Server) routes() {
 	mux.Handle("/comfyui", apiChain.ThenFunc(handleComfyUIRedirect))
 	mux.Handle("/comfyui/{comfyPath...}", apiChain.ThenFunc(s.handleComfyUI))
 
+	// Ollama compatibility shim (see ollama_compat.go). /api/embed goes
+	// through the full model chain so auth, filters, and inflight tracking
+	// apply; the adapter only translates the endpoint dialect.
+	mux.Handle("POST /api/embed", modelChain.Then(ollamaEmbedAdapter(dispatch)))
+	mux.Handle("GET /api/ps", apiChain.ThenFunc(s.handleOllamaPs))
+
 	// API group (API-key protected) consumed by the UI.
 	mux.Handle("POST /api/models/unload", apiChain.ThenFunc(s.handleAPIUnloadAll))
 	mux.Handle("POST /api/models/unload/{model...}", apiChain.ThenFunc(s.handleAPIUnloadModel))

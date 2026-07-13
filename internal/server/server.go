@@ -257,15 +257,20 @@ func stripAudioAPIPrefix(r *http.Request) {
 func (s *Server) routes() {
 
 	authMW := CreateAuthMiddleware(s.cfg)
+	requestContextMW := CreateRequestContextMiddleware(s.cfg)
+	filterMW := CreateFilterMiddleware(s.cfg)
+	formFilterMW := CreateFormFilterMiddleware(s.cfg)
+	inflightMW := CreateInflightMiddleware(s.inflight, s.cfg)
+	metricsMW := CreateMetricsMiddleware(s.metrics, s.cfg)
 	modelChain := chain.New(
 		authMW,
 		CreateProfileMiddleware(s),
 		CreateSelectorMiddleware(s),
-		CreateRequestContextMiddleware(s.cfg),
-		CreateInflightMiddleware(s.inflight, s.cfg),
-		CreateFilterMiddleware(s.cfg),
-		CreateFormFilterMiddleware(s.cfg),
-		CreateMetricsMiddleware(s.metrics, s.cfg),
+		requestContextMW,
+		inflightMW,
+		filterMW,
+		formFilterMW,
+		metricsMW,
 	)
 	// Custom endpoints only need auth.
 	apiChain := chain.New(authMW)
@@ -321,10 +326,12 @@ func (s *Server) routes() {
 	mux.Handle("/comfyui", apiChain.ThenFunc(handleComfyUIRedirect))
 	mux.Handle("/comfyui/{comfyPath...}", apiChain.ThenFunc(s.handleComfyUI))
 
-	// Ollama compatibility shim (see ollama_compat.go). /api/embed goes
-	// through the full model chain so auth, filters, and inflight tracking
-	// apply; the adapter only translates the endpoint dialect.
-	mux.Handle("POST /api/embed", modelChain.Then(ollamaEmbedAdapter(dispatch)))
+	// Ollama compatibility shim (see ollama_compat.go). The metrics
+	// middleware runs inside the adapter, after the request is rewritten to
+	// /v1/embeddings, so activity records the request under that path with
+	// token usage parsed from the untranslated upstream response.
+	ollamaEmbedChain := chain.New(authMW, requestContextMW, inflightMW, filterMW)
+	mux.Handle("POST /api/embed", ollamaEmbedChain.Then(ollamaEmbedAdapter(metricsMW(dispatch))))
 	mux.Handle("GET /api/ps", apiChain.ThenFunc(s.handleOllamaPs))
 
 	// API group (API-key protected) consumed by the UI.

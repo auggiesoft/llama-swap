@@ -98,8 +98,9 @@
         const parsed = JSON.parse(data);
         const delta = parsed.choices?.[0]?.delta;
         if (delta?.content) result.content += delta.content;
-        if (delta?.reasoning_content) result.reasoning += delta.reasoning_content;
-        if (delta?.reasoning) result.reasoning += delta.reasoning;
+        // vLLM sends the same text under both keys; take one, as chatApi.ts does
+        const reasoning = delta?.reasoning_content || delta?.reasoning;
+        if (reasoning) result.reasoning += reasoning;
       } catch {
         // skip unparseable lines
       }

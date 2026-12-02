@@ -2,11 +2,14 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"runtime"
 	"sort"
 	"strings"
@@ -15,14 +18,26 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
 type peerMember struct {
 	peerID       string
+	proxyRaw     string
+	proxyURL     *url.URL
 	reverseProxy *httputil.ReverseProxy
 	apiKey       string
+	healthCfg    config.PeerHealthCheckConfig
+	probeClient  *http.Client
+
+	healthMu     sync.RWMutex
+	online       bool
+	loadedModels map[string]PeerModelInfo
+	latencyMs    int64
+	lastChecked  time.Time
+	lastErr      string
 }
 
 type peerRoute struct {
@@ -31,9 +46,14 @@ type peerRoute struct {
 }
 
 type Peer struct {
-	cfg    config.Config
-	logger *logmon.Monitor
-	peers  map[string]*peerRoute
+	cfg     config.Config
+	logger  *logmon.Monitor
+	peers   map[string]*peerRoute
+	members []*peerMember
+
+	probeCtx    context.Context
+	probeCancel context.CancelFunc
+	probeWG     sync.WaitGroup
 
 	shutdownCtx  context.Context
 	shutdownFn   context.CancelFunc
@@ -56,8 +76,44 @@ func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 	}
 	sort.Strings(peerIDs)
 
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	shutdownCtx, shutdownFn := context.WithCancel(context.Background())
+
+	p := &Peer{
+		cfg:         cfg,
+		logger:      logger,
+		peers:       modelMap,
+		members:     make([]*peerMember, 0, len(peerIDs)),
+		probeCtx:    probeCtx,
+		probeCancel: probeCancel,
+		shutdownCtx: shutdownCtx,
+		shutdownFn:  shutdownFn,
+	}
+
 	for _, peerID := range peerIDs {
 		peer := peers[peerID]
+		proxyURL := peer.ProxyURL
+		if proxyURL == nil && peer.Proxy != "" {
+			if parsed, err := url.Parse(peer.Proxy); err == nil {
+				proxyURL = parsed
+			}
+		}
+
+		hc := peer.HealthCheck
+		if hc.Enabled {
+			if hc.Path == "" {
+				hc.Path = "/v1/models"
+			}
+			if !strings.HasPrefix(hc.Path, "/") {
+				hc.Path = "/" + hc.Path
+			}
+			if hc.Interval < 1 {
+				hc.Interval = 10
+			}
+			if hc.Timeout < 1 {
+				hc.Timeout = 2
+			}
+		}
 
 		peerTransport := &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
@@ -74,10 +130,34 @@ func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 			IdleConnTimeout:       time.Duration(peer.Timeouts.IdleConn) * time.Second,
 		}
 
+		pp := &peerMember{
+			peerID:       peerID,
+			proxyRaw:     peer.Proxy,
+			proxyURL:     proxyURL,
+			apiKey:       peer.ApiKey,
+			healthCfg:    hc,
+			online:       !hc.Enabled,
+			loadedModels: make(map[string]PeerModelInfo),
+		}
+		if hc.Enabled {
+			pp.probeClient = &http.Client{
+				Timeout: time.Duration(hc.Timeout) * time.Second,
+				Transport: &http.Transport{
+					Proxy: http.ProxyFromEnvironment,
+					DialContext: (&net.Dialer{
+						Timeout: time.Duration(hc.Timeout) * time.Second,
+					}).DialContext,
+					TLSHandshakeTimeout: time.Duration(hc.Timeout) * time.Second,
+					MaxIdleConnsPerHost: 2,
+					IdleConnTimeout:     30 * time.Second,
+				},
+			}
+		}
+
 		reverseProxy := &httputil.ReverseProxy{
 			Transport: peerTransport,
 			Rewrite: func(r *httputil.ProxyRequest) {
-				r.SetURL(peer.ProxyURL)
+				r.SetURL(proxyURL)
 				r.Out.Host = r.Out.URL.Host
 			},
 		}
@@ -96,6 +176,9 @@ func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 				logger.Debugf("peer %s: request cancelled: %v", peerID, err)
 			} else {
 				logger.Warnf("peer %s: proxy error: %v", peerID, err)
+				if pp.healthCfg.Enabled {
+					p.markPeerOffline(pp, err.Error())
+				}
 			}
 
 			// Only a client that actually hung up gets the recorded-only
@@ -112,11 +195,8 @@ func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 			swaputil.SendResponse(w, r, http.StatusBadGateway, errMsg)
 		}
 
-		pp := &peerMember{
-			peerID:       peerID,
-			reverseProxy: reverseProxy,
-			apiKey:       peer.ApiKey,
-		}
+		pp.reverseProxy = reverseProxy
+		p.members = append(p.members, pp)
 
 		seen := make(map[string]struct{})
 		for _, modelID := range peer.Models {
@@ -141,15 +221,19 @@ func NewPeer(cfg config.Config, logger *logmon.Monitor) (*Peer, error) {
 		modelMap[modelID] = routes[0]
 	}
 
-	shutdownCtx, shutdownFn := context.WithCancel(context.Background())
+	for _, member := range p.members {
+		if !member.healthCfg.Enabled {
+			continue
+		}
+		m := member
+		p.probeWG.Add(1)
+		go func() {
+			defer p.probeWG.Done()
+			p.runPeerProbeLoop(m)
+		}()
+	}
 
-	return &Peer{
-		cfg:         cfg,
-		logger:      logger,
-		peers:       modelMap,
-		shutdownCtx: shutdownCtx,
-		shutdownFn:  shutdownFn,
-	}, nil
+	return p, nil
 }
 
 func (r *Peer) Handles(model string) bool {
@@ -157,10 +241,294 @@ func (r *Peer) Handles(model string) bool {
 	return ok
 }
 
+// IsModelAvailable reports whether the named peer model (FQN or unique bare
+// model ID) is currently online and loaded on its peer. Peers without health
+// checks enabled are always treated as available.
+func (r *Peer) IsModelAvailable(model string) bool {
+	route, ok := r.peers[model]
+	if !ok {
+		return false
+	}
+	pp := route.member
+	if !pp.healthCfg.Enabled {
+		return true
+	}
+	pp.healthMu.RLock()
+	defer pp.healthMu.RUnlock()
+	if !pp.online {
+		return false
+	}
+	if !pp.healthCfg.ShouldCheckModels() {
+		return true
+	}
+	_, loaded := pp.loadedModels[route.modelID]
+	return loaded
+}
+
+// ModelContextLength returns the context length discovered from the peer's
+// /v1/models response for the given model, or 0 if unknown.
+func (r *Peer) ModelContextLength(model string) int {
+	route, ok := r.peers[model]
+	if !ok {
+		return 0
+	}
+	pp := route.member
+	if !pp.healthCfg.Enabled {
+		return 0
+	}
+	pp.healthMu.RLock()
+	defer pp.healthMu.RUnlock()
+	if info, ok := pp.loadedModels[route.modelID]; ok {
+		return info.ContextLength
+	}
+	return 0
+}
+
+// PeerStatuses returns a snapshot of every configured peer sorted by ID.
+func (r *Peer) PeerStatuses() []PeerStatus {
+	out := make([]PeerStatus, 0, len(r.members))
+	for _, pp := range r.members {
+		pp.healthMu.RLock()
+		st := PeerStatus{
+			ID:          pp.peerID,
+			Proxy:       pp.proxyRaw,
+			HealthCheck: pp.healthCfg.Enabled,
+			Online:      pp.online,
+			LatencyMs:   pp.latencyMs,
+			LastError:   pp.lastErr,
+		}
+		if !pp.lastChecked.IsZero() {
+			t := pp.lastChecked
+			st.LastChecked = &t
+		}
+		if len(pp.loadedModels) > 0 {
+			models := make([]PeerModelInfo, 0, len(pp.loadedModels))
+			for _, m := range pp.loadedModels {
+				models = append(models, m)
+			}
+			sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+			st.LoadedModels = models
+		}
+		pp.healthMu.RUnlock()
+		out = append(out, st)
+	}
+	return out
+}
+
+// ProbeNow triggers an immediate synchronous probe of all health-checked peers.
+func (r *Peer) ProbeNow(ctx context.Context) {
+	for _, pp := range r.members {
+		if pp.healthCfg.Enabled {
+			r.probePeer(ctx, pp)
+		}
+	}
+}
+
+func (r *Peer) runPeerProbeLoop(pp *peerMember) {
+	r.probePeer(r.probeCtx, pp)
+
+	ticker := time.NewTicker(time.Duration(pp.healthCfg.Interval) * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.probeCtx.Done():
+			return
+		case <-ticker.C:
+			r.probePeer(r.probeCtx, pp)
+		}
+	}
+}
+
+func peerProbeURL(base *url.URL, probePath string) string {
+	if base == nil {
+		return ""
+	}
+	u := *base
+	basePath := strings.TrimRight(u.Path, "/")
+	if !strings.HasPrefix(probePath, "/") {
+		probePath = "/" + probePath
+	}
+	if strings.HasSuffix(basePath, "/v1") && strings.HasPrefix(probePath, "/v1/") {
+		basePath = strings.TrimSuffix(basePath, "/v1")
+	}
+	u.Path = basePath + probePath
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+type peerModelsResponse struct {
+	Data []struct {
+		ID            string `json:"id"`
+		OwnedBy       string `json:"owned_by"`
+		ContextLength int    `json:"context_length"`
+		MaxModelLen   int    `json:"max_model_len"`
+		ContextWindow int    `json:"context_window"`
+		Meta          struct {
+			NCtx int `json:"n_ctx"`
+		} `json:"meta"`
+		Status struct {
+			Value string `json:"value"`
+		} `json:"status"`
+	} `json:"data"`
+}
+
+func parsePeerModels(body []byte) (map[string]PeerModelInfo, error) {
+	var parsed peerModelsResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	loaded := make(map[string]PeerModelInfo, len(parsed.Data))
+	for _, item := range parsed.Data {
+		if item.ID == "" {
+			continue
+		}
+		statusVal := strings.TrimSpace(item.Status.Value)
+		if statusVal != "" && !strings.EqualFold(statusVal, "loaded") && !strings.EqualFold(statusVal, "ready") {
+			continue
+		}
+		ctxLen := item.ContextLength
+		if ctxLen <= 0 {
+			ctxLen = item.MaxModelLen
+		}
+		if ctxLen <= 0 {
+			ctxLen = item.ContextWindow
+		}
+		if ctxLen <= 0 {
+			ctxLen = item.Meta.NCtx
+		}
+		loaded[item.ID] = PeerModelInfo{
+			ID:            item.ID,
+			ContextLength: ctxLen,
+			OwnedBy:       item.OwnedBy,
+			Status:        statusVal,
+		}
+	}
+	return loaded, nil
+}
+
+func sameLoadedModels(a, b map[string]PeerModelInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va.ContextLength != vb.ContextLength {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Peer) probePeer(ctx context.Context, pp *peerMember) {
+	probeURL := peerProbeURL(pp.proxyURL, pp.healthCfg.Path)
+	if probeURL == "" {
+		r.updatePeerHealth(pp, false, 0, nil, "missing peer proxy URL")
+		return
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(pp.healthCfg.Timeout)*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		r.updatePeerHealth(pp, false, 0, nil, err.Error())
+		return
+	}
+	if pp.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+pp.apiKey)
+		req.Header.Set("x-api-key", pp.apiKey)
+	}
+
+	start := time.Now()
+	resp, err := pp.probeClient.Do(req)
+	latencyMs := time.Since(start).Milliseconds()
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		r.updatePeerHealth(pp, false, latencyMs, nil, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		r.updatePeerHealth(pp, false, latencyMs, nil, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		return
+	}
+	if readErr != nil {
+		r.updatePeerHealth(pp, false, latencyMs, nil, readErr.Error())
+		return
+	}
+
+	if !pp.healthCfg.ShouldCheckModels() {
+		r.updatePeerHealth(pp, true, latencyMs, nil, "")
+		return
+	}
+
+	loaded, parseErr := parsePeerModels(body)
+	if parseErr != nil {
+		r.updatePeerHealth(pp, false, latencyMs, nil, fmt.Sprintf("parse models: %v", parseErr))
+		return
+	}
+	r.updatePeerHealth(pp, true, latencyMs, loaded, "")
+}
+
+func (r *Peer) markPeerOffline(pp *peerMember, reason string) {
+	r.updatePeerHealth(pp, false, 0, nil, reason)
+}
+
+func (r *Peer) updatePeerHealth(pp *peerMember, online bool, latencyMs int64, loaded map[string]PeerModelInfo, errMsg string) {
+	if loaded == nil {
+		loaded = make(map[string]PeerModelInfo)
+	}
+
+	pp.healthMu.Lock()
+	prevOnline := pp.online
+	prevLoaded := pp.loadedModels
+	hadChecked := !pp.lastChecked.IsZero()
+
+	pp.online = online
+	pp.latencyMs = latencyMs
+	pp.loadedModels = loaded
+	pp.lastChecked = time.Now()
+	pp.lastErr = errMsg
+	pp.healthMu.Unlock()
+
+	changed := prevOnline != online || !sameLoadedModels(prevLoaded, loaded)
+	if !changed {
+		return
+	}
+
+	if r.logger != nil {
+		if online {
+			ids := make([]string, 0, len(loaded))
+			for id := range loaded {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			r.logger.Infof("peer %s: online (%d ms, models=%v)", pp.peerID, latencyMs, ids)
+		} else if hadChecked || prevOnline {
+			r.logger.Warnf("peer %s: offline (%s)", pp.peerID, errMsg)
+		}
+	}
+
+	event.Emit(swaputil.PeerStateChangeEvent{
+		PeerID: pp.peerID,
+		Online: online,
+	})
+}
+
 func (r *Peer) Shutdown(timeout time.Duration) error {
 	if !r.shuttingDown.CompareAndSwap(false, true) {
 		return fmt.Errorf("shutdown already in progress")
 	}
+
+	r.probeCancel()
+	r.probeWG.Wait()
 
 	if timeout == 0 {
 		r.shutdownFn()

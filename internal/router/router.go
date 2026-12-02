@@ -54,3 +54,41 @@ type LocalRouter interface {
 	// model is not known to this router.
 	ProcessLogger(modelID string) (*logmon.Monitor, bool)
 }
+
+// PeerModelInfo describes a single model currently reported as loaded by a
+// health-checked remote peer's /v1/models endpoint.
+type PeerModelInfo struct {
+	ID            string `json:"id"`
+	ContextLength int    `json:"context_length,omitempty"`
+	OwnedBy       string `json:"owned_by,omitempty"`
+	Status        string `json:"status,omitempty"`
+}
+
+// PeerStatus is the live health snapshot of a configured remote peer, surfaced
+// by GET /api/peers and used to drive /api/events modelStatus updates.
+type PeerStatus struct {
+	ID           string          `json:"id"`
+	Proxy        string          `json:"proxy"`
+	HealthCheck  bool            `json:"health_check"`
+	Online       bool            `json:"online"`
+	LatencyMs    int64           `json:"latency_ms,omitempty"`
+	LoadedModels []PeerModelInfo `json:"loaded_models,omitempty"`
+	LastChecked  *time.Time      `json:"last_checked,omitempty"`
+	LastError    string          `json:"last_error,omitempty"`
+}
+
+// PeerInspector is optionally implemented by peer routers that track remote
+// host health and loaded model availability.
+type PeerInspector interface {
+	// IsModelAvailable reports whether the named peer model (FQN or unique bare
+	// model ID) is currently reachable and loaded on its peer. Peers without
+	// health checks enabled are always considered available.
+	IsModelAvailable(model string) bool
+
+	// ModelContextLength returns the context length discovered from the peer's
+	// /v1/models response for the given model, or 0 if unknown.
+	ModelContextLength(model string) int
+
+	// PeerStatuses returns a snapshot of all configured peers sorted by ID.
+	PeerStatuses() []PeerStatus
+}

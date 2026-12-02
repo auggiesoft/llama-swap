@@ -382,6 +382,17 @@
                                 "minimum": 1,
                                 "default": 1,
                                 "description": "Requests reserved per active target before spilling over to the next target."
+                            },
+                            "sticky": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "Pin multi-turn sessions to the target that served their first turn (by session header or prompt prefix hash) to preserve KV prefix caches."
+                            },
+                            "stickyTTL": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "default": 1800,
+                                "description": "Seconds to keep a sticky session affinity binding before expiring."
                             }
                         },
                         "additionalProperties": false,
@@ -713,6 +724,41 @@
                         "additionalProperties": false,
                         "default": {},
                         "description": "Dictionary of filter settings for peer requests. Supports stripParams and setParams."
+                    },
+                    "healthCheck": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "Enable periodic background health probing for this peer."
+                            },
+                            "path": {
+                                "type": "string",
+                                "default": "/v1/models",
+                                "description": "Endpoint path to probe on the peer."
+                            },
+                            "interval": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "default": 10,
+                                "description": "Seconds between health probes."
+                            },
+                            "timeout": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "default": 2,
+                                "description": "Timeout in seconds for each health probe."
+                            },
+                            "checkModels": {
+                                "type": "boolean",
+                                "default": true,
+                                "description": "Parse /v1/models and require the requested model ID to be loaded on the peer."
+                            }
+                        },
+                        "additionalProperties": false,
+                        "default": {},
+                        "description": "Optional background health checking and model discovery for intermittent peers."
                     },
                     "timeouts": {
                         "type": "object",

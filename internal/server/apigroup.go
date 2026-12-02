@@ -13,6 +13,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/perf"
+	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
@@ -125,13 +126,44 @@ func (s *Server) modelStatus() []apiModel {
 		})
 	}
 
-	for peerID, peer := range s.cfg.Peers {
+	inspector, hasInspector := s.peer.(router.PeerInspector)
+	peerIDs := make([]string, 0, len(s.cfg.Peers))
+	for peerID := range s.cfg.Peers {
+		peerIDs = append(peerIDs, peerID)
+	}
+	sort.Strings(peerIDs)
+
+	for _, peerID := range peerIDs {
+		peer := s.cfg.Peers[peerID]
 		for _, modelID := range peer.Models {
-			models = append(models, apiModel{Id: config.PeerModelFQN(peerID, modelID), PeerID: peerID})
+			fqn := config.PeerModelFQN(peerID, modelID)
+			entry := apiModel{Id: fqn, PeerID: peerID}
+			if peer.HealthCheck.Enabled && hasInspector {
+				if inspector.IsModelAvailable(fqn) {
+					entry.State = "ready"
+				} else {
+					entry.State = "stopped"
+				}
+				entry.ContextLength = inspector.ModelContextLength(fqn)
+			}
+			models = append(models, entry)
 		}
 	}
 
 	return models
+}
+
+// handleAPIPeers serves live health and loaded-model status for configured peers.
+func (s *Server) handleAPIPeers(w http.ResponseWriter, r *http.Request) {
+	var peers []router.PeerStatus
+	if inspector, ok := s.peer.(router.PeerInspector); ok {
+		peers = inspector.PeerStatuses()
+	}
+	if peers == nil {
+		peers = []router.PeerStatus{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"peers": peers})
 }
 
 // handleAPIUnloadAll stops every running local process.
@@ -518,6 +550,7 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer event.On(func(e swaputil.ProcessStateChangeEvent) { sendModels() })()
+	defer event.On(func(e swaputil.PeerStateChangeEvent) { sendModels() })()
 	defer event.On(func(e swaputil.ConfigFileChangedEvent) { sendModels() })()
 	defer event.On(func(e swaputil.ProfileChangedEvent) {
 		sendProfile()

@@ -1,16 +1,35 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/tidwall/gjson"
 )
+
+const (
+	defaultStickyTTL       = 30 * time.Minute
+	maxStickyEntries       = 4096
+	maxStickyHashFieldSize = 4096
+)
+
+type stickyEntry struct {
+	targetModelID string
+	expiresAt     time.Time
+}
 
 type selectorContextKey struct{}
 
@@ -32,6 +51,9 @@ type spilloverTarget struct {
 type selectorSpilloverState struct {
 	mu        sync.Mutex
 	spillover int
+	sticky    bool
+	stickyTTL time.Duration
+	stickyMap map[string]stickyEntry
 	targets   []spilloverTarget
 	inflight  map[string]int
 	rr        uint64
@@ -47,10 +69,19 @@ func newSelectorSpilloverTracker(cfg config.Config) *selectorSpilloverTracker {
 		if selector.Strategy != config.SelectorStrategySpillover {
 			continue
 		}
+		ttl := time.Duration(selector.Settings.StickyTTL) * time.Second
+		if ttl <= 0 {
+			ttl = defaultStickyTTL
+		}
 		state := &selectorSpilloverState{
 			spillover: selector.Settings.Spillover,
+			sticky:    selector.Settings.Sticky,
+			stickyTTL: ttl,
 			targets:   make([]spilloverTarget, 0, len(selector.Targets)),
 			inflight:  make(map[string]int, len(selector.Targets)),
+		}
+		if state.sticky {
+			state.stickyMap = make(map[string]stickyEntry)
 		}
 		for _, target := range selector.Targets {
 			modelID, local := cfg.RealModelName(target)
@@ -116,7 +147,15 @@ func CreateSelectorMiddleware(s *Server) chain.Middleware {
 			case config.SelectorStrategyWarm:
 				target, err = strategyWarm(s.cfg, selector, s.local.RunningModels())
 			case config.SelectorStrategySpillover:
-				target, err = strategySpillover(model, spillovers, s.local.RunningModels())
+				var peerAvail func(string) bool
+				if inspector, ok := s.peer.(router.PeerInspector); ok {
+					peerAvail = inspector.IsModelAvailable
+				}
+				var stickyKey string
+				if selector.Settings.Sticky {
+					stickyKey = extractStickyKey(r)
+				}
+				target, err = strategySpilloverWithOptions(model, spillovers, s.local.RunningModels(), peerAvail, stickyKey)
 			default:
 				err = fmt.Errorf("unknown selector strategy %q", selector.Strategy)
 			}
@@ -179,6 +218,16 @@ func strategyWarm(cfg config.Config, selector config.SelectorConfig, running map
 }
 
 func strategySpillover(selectorID string, tracker *selectorSpilloverTracker, running map[string]process.ProcessState) (string, error) {
+	return strategySpilloverWithOptions(selectorID, tracker, running, nil, "")
+}
+
+func strategySpilloverWithOptions(
+	selectorID string,
+	tracker *selectorSpilloverTracker,
+	running map[string]process.ProcessState,
+	peerAvailable func(string) bool,
+	stickyKey string,
+) (string, error) {
 	if tracker == nil || tracker.states[selectorID] == nil {
 		return "", fmt.Errorf("spillover selector %q is not configured", selectorID)
 	}
@@ -188,8 +237,13 @@ func strategySpillover(selectorID string, tracker *selectorSpilloverTracker, run
 
 	active := make([]spilloverTarget, 0, len(state.targets))
 	cold := make([]spilloverTarget, 0, len(state.targets))
+	eligible := make(map[string]spilloverTarget, len(state.targets))
 	for _, target := range state.targets {
 		if !target.local {
+			if peerAvailable != nil && !peerAvailable(target.modelID) {
+				continue
+			}
+			eligible[target.modelID] = target
 			if state.inflight[target.modelID] > 0 {
 				active = append(active, target)
 			} else {
@@ -203,29 +257,84 @@ func strategySpillover(selectorID string, tracker *selectorSpilloverTracker, run
 		case processState == process.StateStopping || processState == process.StateShutdown:
 			continue
 		case processState == process.StateReady || processState == process.StateStarting:
+			eligible[target.modelID] = target
 			active = append(active, target)
 		case state.inflight[target.modelID] > 0:
+			eligible[target.modelID] = target
 			active = append(active, target)
 		case !runningNow || processState == process.StateStopped:
+			eligible[target.modelID] = target
 			cold = append(cold, target)
 		}
 	}
 
-	if len(active) == 0 {
+	now := time.Now()
+	if state.sticky && stickyKey != "" {
+		if entry, ok := state.stickyMap[stickyKey]; ok {
+			if now.Before(entry.expiresAt) {
+				if pinned, ok := eligible[entry.targetModelID]; ok {
+					state.stickyMap[stickyKey] = stickyEntry{
+						targetModelID: pinned.modelID,
+						expiresAt:     now.Add(state.stickyTTL),
+					}
+					return state.reserve(pinned), nil
+				}
+			} else {
+				delete(state.stickyMap, stickyKey)
+			}
+		}
+	}
+
+	var chosen spilloverTarget
+	switch {
+	case len(active) == 0:
 		if len(cold) == 0 {
 			return "", fmt.Errorf("selector %q has no available spillover targets", selectorID)
 		}
-		return state.reserve(cold[0]), nil
+		chosen = cold[0]
+	case state.minimum(active) < state.spillover:
+		chosen = state.pickLeastBusy(active)
+	case len(cold) > 0:
+		chosen = cold[0]
+	default:
+		chosen = state.pickLeastBusy(active)
 	}
 
-	minimum := state.minimum(active)
-	if minimum < state.spillover {
-		return state.reserveLeastBusy(active), nil
+	if state.sticky && stickyKey != "" {
+		state.bindSticky(stickyKey, chosen.modelID, now)
 	}
-	if len(cold) > 0 {
-		return state.reserve(cold[0]), nil
+	return state.reserve(chosen), nil
+}
+
+func (s *selectorSpilloverState) bindSticky(key, targetModelID string, now time.Time) {
+	if s.stickyMap == nil {
+		s.stickyMap = make(map[string]stickyEntry)
 	}
-	return state.reserveLeastBusy(active), nil
+	if len(s.stickyMap) >= maxStickyEntries {
+		for k, v := range s.stickyMap {
+			if !now.Before(v.expiresAt) {
+				delete(s.stickyMap, k)
+			}
+		}
+		if len(s.stickyMap) >= maxStickyEntries {
+			// Evict oldest expiring entry to keep memory strictly bounded.
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range s.stickyMap {
+				if oldestKey == "" || v.expiresAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(s.stickyMap, oldestKey)
+			}
+		}
+	}
+	s.stickyMap[key] = stickyEntry{
+		targetModelID: targetModelID,
+		expiresAt:     now.Add(s.stickyTTL),
+	}
 }
 
 func (s *selectorSpilloverState) reserve(target spilloverTarget) string {
@@ -233,7 +342,7 @@ func (s *selectorSpilloverState) reserve(target spilloverTarget) string {
 	return target.target
 }
 
-func (s *selectorSpilloverState) reserveLeastBusy(targets []spilloverTarget) string {
+func (s *selectorSpilloverState) pickLeastBusy(targets []spilloverTarget) spilloverTarget {
 	minimum := s.minimum(targets)
 	tied := make([]spilloverTarget, 0, len(targets))
 	for _, target := range targets {
@@ -243,7 +352,7 @@ func (s *selectorSpilloverState) reserveLeastBusy(targets []spilloverTarget) str
 	}
 	target := tied[s.rr%uint64(len(tied))]
 	s.rr++
-	return s.reserve(target)
+	return target
 }
 
 func (s *selectorSpilloverState) minimum(targets []spilloverTarget) int {
@@ -254,4 +363,91 @@ func (s *selectorSpilloverState) minimum(targets []spilloverTarget) int {
 		}
 	}
 	return minimum
+}
+
+// extractStickyKey derives a session affinity key for prefix-cache-preserving
+// routing. Explicit session headers/fields win; otherwise it hashes the stable
+// conversation prefix (system/developer instructions + first user turn) from
+// JSON request bodies so multi-turn chats stick to the same host without
+// requiring client-side headers.
+func extractStickyKey(r *http.Request) string {
+	for _, hdr := range []string{"X-Session-Id", "X-Affinity-Key", "X-Bf-Session-Id"} {
+		if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" {
+			return "hdr:" + v
+		}
+	}
+
+	if r.Method == http.MethodGet || r.Body == nil {
+		return ""
+	}
+	if !strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		return ""
+	}
+
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		return ""
+	}
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+
+	for _, field := range []string{"prompt_cache_key", "session_id", "conversation_id"} {
+		if res := gjson.GetBytes(bodyBytes, field); res.Exists() && res.Type == gjson.String {
+			if v := strings.TrimSpace(res.String()); v != "" {
+				return "key:" + v
+			}
+		}
+	}
+
+	h := sha256.New()
+	wrote := false
+	writeCapped := func(label, raw string) {
+		if raw == "" {
+			return
+		}
+		if len(raw) > maxStickyHashFieldSize {
+			raw = raw[:maxStickyHashFieldSize]
+		}
+		h.Write([]byte(label))
+		h.Write([]byte{0})
+		h.Write([]byte(raw))
+		h.Write([]byte{0})
+		wrote = true
+	}
+
+	if sys := gjson.GetBytes(bodyBytes, "system"); sys.Exists() {
+		writeCapped("system", sys.Raw)
+	}
+	if inst := gjson.GetBytes(bodyBytes, "instructions"); inst.Exists() {
+		writeCapped("instructions", inst.Raw)
+	}
+
+	hashMessageArray := func(arr gjson.Result) {
+		arr.ForEach(func(_, item gjson.Result) bool {
+			role := strings.ToLower(item.Get("role").String())
+			if role == "system" || role == "developer" {
+				writeCapped("msg:"+role, item.Raw)
+				return true
+			}
+			writeCapped("msg:first", item.Raw)
+			return false // stop after first non-system turn so Turn 1..N share the same hash
+		})
+	}
+
+	if msgs := gjson.GetBytes(bodyBytes, "messages"); msgs.IsArray() {
+		hashMessageArray(msgs)
+	} else if inp := gjson.GetBytes(bodyBytes, "input"); inp.Exists() {
+		if inp.IsArray() {
+			hashMessageArray(inp)
+		} else {
+			writeCapped("input", inp.Raw)
+		}
+	} else if prompt := gjson.GetBytes(bodyBytes, "prompt"); prompt.Exists() {
+		writeCapped("prompt", prompt.Raw)
+	}
+
+	if !wrote {
+		return ""
+	}
+	sum := h.Sum(nil)
+	return "pfx:" + hex.EncodeToString(sum[:16])
 }

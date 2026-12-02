@@ -11,6 +11,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
@@ -223,6 +224,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	peerInspector, hasPeerInspector := s.peer.(router.PeerInspector)
 	for peerID, peer := range s.cfg.Peers {
 		for _, modelID := range peer.Models {
 			fqn := config.PeerModelFQN(peerID, modelID)
@@ -231,13 +233,23 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 				resolvedPeer == peerID && resolvedModel == modelID {
 				modelIDs[modelID] = struct{}{}
 			}
+			peerStatus := "unloaded"
+			var peerCaps config.ModelCapConfig
+			if peer.HealthCheck.Enabled && hasPeerInspector {
+				if peerInspector.IsModelAvailable(fqn) {
+					peerStatus = "loaded"
+				}
+				if ctxLen := peerInspector.ModelContextLength(fqn); ctxLen > 0 {
+					peerCaps.Context = ctxLen
+				}
+			}
 			data = append(data, newRecord(
 				fqn,
 				peerID+": "+modelID,
 				"",
 				nil,
-				config.ModelCapConfig{},
-				"unloaded",
+				peerCaps,
+				peerStatus,
 				map[string]any{"type": "peer", "peerID": peerID},
 			))
 		}

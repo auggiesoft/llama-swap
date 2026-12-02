@@ -8,6 +8,7 @@ const ActivityLogEventID = 0x05
 const ModelPreloadedEventID = 0x06
 const InFlightRequestsEventID = 0x07
 const ProfileChangedEventID = 0x08
+const PeerStateChangeEventID = 0x09
 
 // ProcessStateChangeEvent is emitted whenever a process transitions between
 // lifecycle states. States are carried as strings so this package stays a leaf
@@ -77,4 +78,15 @@ type ProfileChangedEvent struct {
 
 func (e ProfileChangedEvent) Type() uint32 {
 	return ProfileChangedEventID
+}
+
+// PeerStateChangeEvent is emitted whenever a health-checked peer changes
+// availability or its set of loaded models.
+type PeerStateChangeEvent struct {
+	PeerID string
+	Online bool
+}
+
+func (e PeerStateChangeEvent) Type() uint32 {
+	return PeerStateChangeEventID
 }

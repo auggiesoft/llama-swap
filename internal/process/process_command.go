@@ -558,7 +558,15 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	}()
 
 	abort := func(err error) startResult {
-		p.killProcess(cmd, cmdCancel, cmdDone, 5*time.Second)
+		// A start aborted by an unload gets the model's unload timeout to exit, not a
+		// fixed 5 s: a cmd that parks its engine on SIGTERM (cmd/park-wrapper) needs
+		// longer, and a SIGKILL halfway would leave the engine holding the GPU while
+		// llama-swap counts the card as free.
+		grace := 5 * time.Second
+		if t := time.Duration(p.config.UnloadTimeout) * time.Second; t > grace {
+			grace = t
+		}
+		p.killProcess(cmd, cmdCancel, cmdDone, grace)
 		return startResult{err: err}
 	}
 	prematureExit := func() startResult {

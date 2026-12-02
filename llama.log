@@ -1,6 +1,0 @@
-[1783705977] llama_init_from_gpt_params: setting dry_penalty_last_n to ctx_size = 32768
-[1783705977] warming up the model with an empty run
-[1783705977] Preserved token: 248068
-[1783705977] Preserved token: 248069
-[1783705977] Preserved token: 248058
-[1783705977] Preserved token: 248059

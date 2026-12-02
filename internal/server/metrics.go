@@ -204,6 +204,11 @@ func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *resp
 		} else {
 			tm.Tokens = parsed.Tokens
 			tm.DurationMs = parsed.DurationMs
+			if tm.Tokens.PromptPerSecond < 0 && tm.Tokens.TokensPerSecond < 0 {
+				tm.Tokens.PromptPerSecond, tm.Tokens.TokensPerSecond = streamTimingRates(
+					recorder.headerAt, recorder.firstTokenAt, time.Now(),
+					tm.Tokens.InputTokens, tm.Tokens.CachedTokens, tm.Tokens.OutputTokens)
+			}
 		}
 	} else if gjson.ValidBytes(body) {
 		parsed := gjson.ParseBytes(body)
@@ -559,6 +564,12 @@ type responseBodyCopier struct {
 	status      int
 	wroteHeader bool
 	start       time.Time
+	// headerAt is when the upstream's response headers arrived and firstTokenAt
+	// when the first streamed chunk carrying generated text did. Used to derive
+	// prefill/decode rates for upstreams that report neither llama-server
+	// timings nor a vLLM metrics block (see streamTimingRates).
+	headerAt     time.Time
+	firstTokenAt time.Time
 }
 
 func newBodyCopier(w http.ResponseWriter) *responseBodyCopier {
@@ -582,6 +593,9 @@ func (w *responseBodyCopier) Write(b []byte) (int, error) {
 	if w.status == http.StatusSwitchingProtocols {
 		return w.ResponseWriter.Write(b)
 	}
+	if w.firstTokenAt.IsZero() && hasGeneratedToken(b) {
+		w.firstTokenAt = time.Now()
+	}
 	return w.tee.Write(b)
 }
 
@@ -591,6 +605,7 @@ func (w *responseBodyCopier) WriteHeader(statusCode int) {
 	}
 	w.wroteHeader = true
 	w.status = statusCode
+	w.headerAt = time.Now()
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
@@ -632,3 +647,51 @@ func (w *responseBodyCopier) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 func (w *responseBodyCopier) Status() int          { return w.status }
 func (w *responseBodyCopier) StartTime() time.Time { return w.start }
+
+// tokenKeys are SSE delta fields that carry generated output. A chunk holding
+// one of them with a non-empty value marks the first token.
+var tokenKeys = [][]byte{[]byte(`"content":"`), []byte(`"reasoning":"`), []byte(`"reasoning_content":"`), []byte(`"text":"`), []byte(`"tool_calls":[{`)}
+
+// hasGeneratedToken reports whether a streamed chunk carries generated text
+// (not just the initial role-only delta, which some servers send early).
+func hasGeneratedToken(b []byte) bool {
+	for _, k := range tokenKeys {
+		for off := 0; off < len(b); {
+			i := bytes.Index(b[off:], k)
+			if i < 0 {
+				break
+			}
+			j := off + i + len(k)
+			if k[len(k)-1] == '{' || (j < len(b) && b[j] != '"') {
+				return true
+			}
+			off = j
+		}
+	}
+	return false
+}
+
+// streamTimingRates derives rates from proxy-side timestamps when the upstream
+// reported none (vLLM builds without the per-request metrics block, OpenAI-
+// compatible servers in general). Prefill is measured from the upstream's
+// response headers, which vLLM sends on accepting the request, so model load
+// and llama-swap queueing are excluded; time spent queued inside the upstream
+// is not, so under load the prompt rate reads low. Decode is the output after
+// the first token over the time after it. Values stay -1 (unknown) when a
+// timestamp is missing or the sample is too small to mean anything.
+func streamTimingRates(headerAt, firstTokenAt, end time.Time, input, cached, output int) (promptPerSecond, tokensPerSecond float64) {
+	promptPerSecond, tokensPerSecond = -1, -1
+	if headerAt.IsZero() || firstTokenAt.IsZero() || firstTokenAt.Before(headerAt) {
+		return
+	}
+	if prefill := firstTokenAt.Sub(headerAt).Seconds(); prefill > 0.001 {
+		uncached := input - max(cached, 0)
+		if uncached > 0 {
+			promptPerSecond = float64(uncached) / prefill
+		}
+	}
+	if decode := end.Sub(firstTokenAt).Seconds(); decode > 0.05 && output > 1 {
+		tokensPerSecond = float64(output-1) / decode
+	}
+	return
+}

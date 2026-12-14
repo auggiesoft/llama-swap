@@ -9,6 +9,21 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/tailcat"
 )
 
+type PeerHealthCheckConfig struct {
+	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	Path        string `yaml:"path" json:"path"`
+	Interval    int    `yaml:"interval" json:"interval"`
+	Timeout     int    `yaml:"timeout" json:"timeout"`
+	CheckModels *bool  `yaml:"checkModels" json:"checkModels,omitempty"`
+}
+
+// ShouldCheckModels reports whether health probes should parse /v1/models and
+// verify that each requested model ID is currently loaded on the peer.
+// Defaults to true when checkModels is omitted.
+func (h PeerHealthCheckConfig) ShouldCheckModels() bool {
+	return h.CheckModels == nil || *h.CheckModels
+}
+
 type PeerDictionaryConfig map[string]PeerConfig
 type PeerConfig struct {
 	Proxy      string   `yaml:"proxy"`
@@ -25,7 +40,8 @@ type PeerConfig struct {
 	// that only list literal models.
 	Catalog *PeerCatalogConfig `yaml:"catalog,omitempty"`
 
-	Filters Filters `yaml:"filters"`
+	Filters     Filters               `yaml:"filters"`
+	HealthCheck PeerHealthCheckConfig `yaml:"healthCheck"`
 
 	// Timeout settings for proxy connections
 	Timeouts TimeoutsConfig `yaml:"timeouts"`
@@ -144,6 +160,12 @@ func (c *PeerConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		Proxy:   "",
 		ApiKey:  "",
 		Filters: Filters{},
+		HealthCheck: PeerHealthCheckConfig{
+			Enabled:  false,
+			Path:     "/v1/models",
+			Interval: 10,
+			Timeout:  2,
+		},
 
 		// Mostly matches http.DefaultTransport. HTTP peers retain the 60s
 		// response-header timeout from before PR #619.
@@ -180,6 +202,22 @@ func (c *PeerConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 
 	if err := normalizePeerModels(&defaults); err != nil {
 		return err
+	}
+
+	if defaults.HealthCheck.Enabled {
+		defaults.HealthCheck.Path = strings.TrimSpace(defaults.HealthCheck.Path)
+		if defaults.HealthCheck.Path == "" {
+			defaults.HealthCheck.Path = "/v1/models"
+		}
+		if !strings.HasPrefix(defaults.HealthCheck.Path, "/") {
+			defaults.HealthCheck.Path = "/" + defaults.HealthCheck.Path
+		}
+		if defaults.HealthCheck.Interval < 1 {
+			return fmt.Errorf("peer healthCheck.interval must be >= 1")
+		}
+		if defaults.HealthCheck.Timeout < 1 {
+			return fmt.Errorf("peer healthCheck.timeout must be >= 1")
+		}
 	}
 
 	*c = PeerConfig(defaults)

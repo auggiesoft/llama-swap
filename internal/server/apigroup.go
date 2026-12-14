@@ -183,14 +183,33 @@ func (s *Server) modelStatus() []apiModel {
 		})
 	}
 
+	inspector, hasInspector := s.peer.(router.PeerInspector)
+	peerIDs := make([]string, 0, len(s.cfg.Peers))
 	for peerID := range s.cfg.Peers {
+		peerIDs = append(peerIDs, peerID)
+	}
+	sort.Strings(peerIDs)
+
+	for _, peerID := range peerIDs {
+		peer := s.cfg.Peers[peerID]
 		for _, modelID := range s.cfg.PeerModelIDs(peerID) {
-			m := apiModel{Id: config.PeerModelFQN(peerID, modelID), PeerID: peerID}
+			fqn := config.PeerModelFQN(peerID, modelID)
+			m := apiModel{Id: fqn, PeerID: peerID}
 			if record, ok := s.cfg.PeerModelRecord(peerID, modelID); ok {
 				m.Name, _ = record["name"].(string)
 				m.Description, _ = record["description"].(string)
 				if n, ok := record["context_length"].(float64); ok {
 					m.ContextLength = int(n)
+				}
+			}
+			if peer.HealthCheck.Enabled && hasInspector {
+				if inspector.IsModelAvailable(fqn) {
+					m.State = "ready"
+				} else {
+					m.State = "stopped"
+				}
+				if ctxLen := inspector.ModelContextLength(fqn); ctxLen > 0 {
+					m.ContextLength = ctxLen
 				}
 			}
 			models = append(models, m)
@@ -727,6 +746,7 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 			event.On(func(e swaputil.ModelCapabilitiesChangedEvent) { sendModels() }),
 			event.On(func(e swaputil.ConfigFileChangedEvent) { sendModels() }),
 			event.On(func(e swaputil.PeerCatalogChangedEvent) { sendModels() }),
+			event.On(func(e swaputil.PeerStateChangeEvent) { sendModels() }),
 			event.On(func(e swaputil.ProfileChangedEvent) {
 				sendProfile()
 				sendModels()
@@ -832,6 +852,19 @@ func (s *Server) peerStatus() []apiPeer {
 func (s *Server) handleAPIPeers(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(s.peerStatus())
+}
+
+// handleAPIPeersHealth serves live health and loaded-model status for configured peers.
+func (s *Server) handleAPIPeersHealth(w http.ResponseWriter, r *http.Request) {
+	var peers []router.PeerStatus
+	if inspector, ok := s.peer.(router.PeerInspector); ok {
+		peers = inspector.PeerStatuses()
+	}
+	if peers == nil {
+		peers = []router.PeerStatus{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"peers": peers})
 }
 
 // handleAPIRefreshPeer fetches a peer's model catalog now and responds with

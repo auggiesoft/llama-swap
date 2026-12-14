@@ -13,6 +13,7 @@ const ProcessLoadingEventID = 0x0A
 const InferencePausedEventID = 0x0B
 const UpstreamDetectedEventID = 0x0C
 const PeerCatalogChangedEventID = 0x0D
+const PeerStateChangeEventID = 0x0E
 
 // ProcessStateChangeEvent is emitted whenever a process transitions between
 // lifecycle states. States are carried as strings so this package stays a leaf
@@ -127,4 +128,15 @@ type PeerCatalogChangedEvent struct {
 
 func (e PeerCatalogChangedEvent) Type() uint32 {
 	return PeerCatalogChangedEventID
+}
+
+// PeerStateChangeEvent is emitted whenever a health-checked peer changes
+// availability or its set of loaded models.
+type PeerStateChangeEvent struct {
+	PeerID string
+	Online bool
+}
+
+func (e PeerStateChangeEvent) Type() uint32 {
+	return PeerStateChangeEventID
 }

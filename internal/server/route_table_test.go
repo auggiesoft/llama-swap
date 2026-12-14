@@ -28,8 +28,10 @@ func TestServer_RouteAccess(t *testing.T) {
 		operator  = "operator"
 	)
 	want := map[string]string{
-		"GET /v1/models": inference,
-		"GET /models":    inference,
+		"GET /v1/models":  inference,
+		"GET /models":     inference,
+		"POST /api/embed": inference,
+		"GET /api/ps":     inference,
 
 		"GET /health":      public,
 		"GET /wol-health":  public,
@@ -70,6 +72,7 @@ func TestServer_RouteAccess(t *testing.T) {
 		"GET /api/hardware":                  operator,
 		"GET /api/tailcat":                   operator,
 		"GET /api/peers":                     operator,
+		"GET /api/peers/health":              operator,
 		"POST /api/peers/{peer}/refresh":     operator,
 		"GET /api/captures/{id}":             operator,
 		"DELETE /api/captures/{id}":          operator,

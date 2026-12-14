@@ -16,7 +16,9 @@ const (
 
 // SelectorSettings contains strategy-specific selector settings.
 type SelectorSettings struct {
-	Spillover int `yaml:"spillover" json:"spillover"`
+	Spillover int  `yaml:"spillover" json:"spillover"`
+	Sticky    bool `yaml:"sticky" json:"sticky"`
+	StickyTTL int  `yaml:"stickyTTL" json:"stickyTTL"`
 	// NoEvict makes a fit selector reject the request (429) instead of
 	// choosing a target that would stop a running model.
 	NoEvict bool `yaml:"no_evict" json:"no_evict"`
@@ -40,7 +42,7 @@ func (c *SelectorConfig) UnmarshalYAML(value *yaml.Node) error {
 	type rawSelectorConfig SelectorConfig
 	defaults := rawSelectorConfig{
 		Targets:  []string{},
-		Settings: SelectorSettings{Spillover: 1},
+		Settings: SelectorSettings{Spillover: 1, StickyTTL: 1800},
 		Metadata: map[string]any{},
 	}
 	if err := value.Decode(&defaults); err != nil {
@@ -122,6 +124,9 @@ func validateSelectors(config Config) error {
 		}
 		if selector.Settings.Spillover < 1 {
 			return fmt.Errorf("selectors.%s.settings.spillover must be >= 1", selectorID)
+		}
+		if selector.Settings.Sticky && selector.Settings.StickyTTL < 1 {
+			return fmt.Errorf("selectors.%s.settings.stickyTTL must be >= 1", selectorID)
 		}
 
 		if err := checkDuplicateTargets(selectorID, resolvedTargets); err != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
@@ -233,7 +234,8 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	for peerID := range s.cfg.Peers {
+	peerInspector, hasPeerInspector := s.peer.(router.PeerInspector)
+	for peerID, peer := range s.cfg.Peers {
 		for _, modelID := range s.cfg.PeerModelIDs(peerID) {
 			fqn := config.PeerModelFQN(peerID, modelID)
 			modelIDs[fqn] = struct{}{}
@@ -246,8 +248,31 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			}
 			if record, ok := s.cfg.PeerModelRecord(peerID, modelID); ok {
 				if rec, ok := peerCatalogRecord(fqn, peerID, modelID, record, created); ok {
+					if peer.HealthCheck.Enabled && hasPeerInspector {
+						if peerInspector.IsModelAvailable(fqn) {
+							rec.Status = map[string]any{"value": "loaded"}
+						} else {
+							rec.Status = map[string]any{"value": "unloaded"}
+						}
+						if rec.ContextLength == 0 {
+							if ctxLen := peerInspector.ModelContextLength(fqn); ctxLen > 0 {
+								rec.ContextLength = ctxLen
+							}
+						}
+					}
 					data = append(data, rec)
 					continue
+				}
+			}
+			peerStatus := ""
+			var peerCaps config.ModelCapConfig
+			if peer.HealthCheck.Enabled && hasPeerInspector {
+				peerStatus = "unloaded"
+				if peerInspector.IsModelAvailable(fqn) {
+					peerStatus = "loaded"
+				}
+				if ctxLen := peerInspector.ModelContextLength(fqn); ctxLen > 0 {
+					peerCaps.Context = ctxLen
 				}
 			}
 			data = append(data, newRecord(
@@ -255,8 +280,8 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 				peerID+": "+modelID,
 				"",
 				nil,
-				config.ModelCapConfig{},
-				"",
+				peerCaps,
+				peerStatus,
 				map[string]any{"type": "peer", "peerID": peerID},
 			))
 		}
